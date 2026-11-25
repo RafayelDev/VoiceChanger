@@ -1,0 +1,9 @@
+# Python
+__pycache__/
+*.pyc
+
+# Личные настройки (устройства, свои голоса)
+config.json
+
+# Драйвер VB-CABLE — чужая программа, скачивается с https://vb-audio.com/Cable/
+VBCABLE/

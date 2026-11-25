@@ -1,0 +1,608 @@
+"""Войсченджер в реальном времени — окно программы."""
+import json
+import os
+import queue
+import tkinter as tk
+from tkinter import ttk, messagebox, simpledialog
+
+from audio_router import (AudioRouter, host_apis, list_devices, default_device,
+                          find_virtual_output)
+from hotkeys import GlobalHotkeys
+from presets import BUILTIN_PRESETS
+from voice_engine import DEFAULT_PARAMS
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+
+BG = "#16171d"
+PANEL = "#1f2129"
+PANEL2 = "#2a2d38"
+FG = "#e8e9ee"
+MUTED = "#8b8fa3"
+ACCENT = "#7c5cff"
+GOOD = "#3ecf8e"
+WARN = "#ffb547"
+BAD = "#ff5c7a"
+FONT = ("Segoe UI", 10)
+FONT_B = ("Segoe UI Semibold", 10)
+FONT_H = ("Segoe UI Semibold", 13)
+
+# (ключ, подпись, мин, макс, шаг, вкладка)
+SLIDERS = [
+    ("pitch", "Высота голоса (полутоны)", -12, 12, 0.5, "Голос"),
+    ("formant", "Тембр / форманты (полутоны)", -12, 12, 0.5, "Голос"),
+    ("robot_f0", "Нота робота (Гц)", 40, 400, 1, "Голос"),
+    ("vibrato_depth", "Вибрато: глубина", 0, 3, 0.05, "Голос"),
+    ("vibrato_rate", "Вибрато: скорость (Гц)", 0.5, 12, 0.1, "Голос"),
+    ("ring_mix", "Металл (кольцевая модуляция)", 0, 1, 0.01, "Эффекты"),
+    ("ring_freq", "Металл: частота (Гц)", 10, 1000, 1, "Эффекты"),
+    ("distortion", "Искажение (дисторшн)", 0, 1, 0.01, "Эффекты"),
+    ("bits", "Биткрашер: биты (16 = выкл)", 2, 16, 1, "Эффекты"),
+    ("downsample", "Биткрашер: понижение частоты", 1, 16, 1, "Эффекты"),
+    ("lowcut", "Срез низов (Гц, 0 = выкл)", 0, 1500, 10, "Эффекты"),
+    ("highcut", "Срез верхов (Гц, 16000 = выкл)", 1000, 16000, 100, "Эффекты"),
+    ("tremolo_depth", "Тремоло: глубина", 0, 1, 0.01, "Эффекты"),
+    ("tremolo_rate", "Тремоло: скорость (Гц)", 0.5, 15, 0.1, "Эффекты"),
+    ("noise", "Шум эфира", 0, 1, 0.01, "Эффекты"),
+    ("echo_mix", "Эхо: громкость", 0, 1, 0.01, "Пространство"),
+    ("echo_delay", "Эхо: задержка (мс)", 10, 1500, 5, "Пространство"),
+    ("echo_feedback", "Эхо: повторы", 0, 0.9, 0.01, "Пространство"),
+    ("reverb_mix", "Реверберация: громкость", 0, 1, 0.01, "Пространство"),
+    ("reverb_size", "Реверберация: размер помещения", 0, 1, 0.01, "Пространство"),
+    ("reverb_damp", "Реверберация: глухость", 0, 1, 0.01, "Пространство"),
+    ("input_gain", "Усиление микрофона (дБ)", -12, 24, 0.5, "Громкость"),
+    ("output_gain", "Громкость выхода (дБ)", -24, 12, 0.5, "Громкость"),
+    ("gate", "Шумовой гейт (дБ, -80 = выкл)", -80, -20, 1, "Громкость"),
+]
+
+MODES = [("Обычный", "normal"), ("Робот", "robot"), ("Шёпот", "whisper")]
+QUALITIES = [("Сбалансированно (лучше звук)", "balanced"),
+             ("Низкая задержка", "low_latency")]
+
+
+def load_config():
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.cfg = load_config()
+        self.router = AudioRouter()
+        self.params = dict(DEFAULT_PARAMS)
+        self.params.update(self.cfg.get("params", {}))
+        self.custom = self.cfg.get("custom_presets", {})
+        self.current_preset = self.cfg.get("preset", "Без эффекта")
+        self.vars = {}
+        self._loading = False
+        self.preset_buttons = {}
+        self.bypass = False
+        self.mute = False
+
+        root.title("VoiceChanger — смена голоса в реальном времени")
+        root.configure(bg=BG)
+        self._style()
+        self._build()
+        root.update_idletasks()
+        root.minsize(root.winfo_reqwidth(), min(root.winfo_reqheight(),
+                                                root.winfo_screenheight() - 80))
+        self._refresh_hostapis()
+        self._apply_params_to_ui()
+        self._highlight_preset()
+
+        self.hotkeys = GlobalHotkeys()
+        self.hotkeys.start()
+        root.after(60, self._tick)
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    # ------------------------------------------------------------------ UI
+    def _style(self):
+        st = ttk.Style(self.root)
+        st.theme_use("clam")
+        st.configure(".", background=BG, foreground=FG, font=FONT)
+        st.configure("TFrame", background=BG)
+        st.configure("Panel.TFrame", background=PANEL)
+        st.configure("TLabel", background=BG, foreground=FG)
+        st.configure("Panel.TLabel", background=PANEL, foreground=FG)
+        st.configure("Muted.TLabel", background=PANEL, foreground=MUTED)
+        st.configure("H.TLabel", background=PANEL, foreground=FG, font=FONT_H)
+        st.configure("TCombobox", fieldbackground=PANEL2, background=PANEL2, foreground=FG,
+                     arrowcolor=FG, bordercolor=PANEL2, lightcolor=PANEL2, darkcolor=PANEL2)
+        st.map("TCombobox", fieldbackground=[("readonly", PANEL2)],
+               foreground=[("readonly", FG)], selectbackground=[("readonly", PANEL2)],
+               selectforeground=[("readonly", FG)])
+        st.configure("TCheckbutton", background=PANEL, foreground=FG)
+        st.map("TCheckbutton", background=[("active", PANEL)])
+        st.configure("TRadiobutton", background=PANEL, foreground=FG)
+        st.map("TRadiobutton", background=[("active", PANEL)])
+        st.configure("TNotebook", background=PANEL, borderwidth=0)
+        st.configure("TNotebook.Tab", background=PANEL2, foreground=MUTED, padding=(14, 6))
+        st.map("TNotebook.Tab", background=[("selected", ACCENT)],
+               foreground=[("selected", "#ffffff")])
+        st.configure("Horizontal.TScale", background=ACCENT, troughcolor=PANEL2,
+                     bordercolor=PANEL, lightcolor=ACCENT, darkcolor=ACCENT, sliderthickness=16)
+        st.map("Horizontal.TScale", background=[("active", "#9b82ff")])
+        st.configure("Vertical.TScrollbar", background=PANEL2, troughcolor=PANEL,
+                     bordercolor=PANEL, arrowcolor=FG)
+        self.root.option_add("*TCombobox*Listbox.background", PANEL2)
+        self.root.option_add("*TCombobox*Listbox.foreground", FG)
+        self.root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        self.root.option_add("*TCombobox*Listbox.font", FONT)
+
+    def _btn(self, parent, text, cmd, color=PANEL2, fg=FG, **kw):
+        b = tk.Button(parent, text=text, command=cmd, bg=color, fg=fg, activebackground=ACCENT,
+                      activeforeground="#fff", relief="flat", bd=0, font=FONT_B,
+                      cursor="hand2", padx=12, pady=6, **kw)
+        return b
+
+    def _build(self):
+        # --- устройства ---
+        top = ttk.Frame(self.root, style="Panel.TFrame", padding=12)
+        top.pack(fill="x", padx=12, pady=(12, 6))
+        ttk.Label(top, text="Устройства", style="H.TLabel").grid(row=0, column=0, sticky="w")
+
+        self.v_api = tk.StringVar()
+        self.v_in = tk.StringVar()
+        self.v_out = tk.StringVar()
+        self.v_mon = tk.StringVar()
+        self.v_mon_on = tk.BooleanVar(value=self.cfg.get("monitor_on", False))
+        self.v_quality = tk.StringVar()
+
+        def row(r, label, var, width=46):
+            ttk.Label(top, text=label, style="Muted.TLabel").grid(row=r, column=0, sticky="w",
+                                                                   pady=3, padx=(0, 8))
+            cb = ttk.Combobox(top, textvariable=var, state="readonly", width=width)
+            cb.grid(row=r, column=1, sticky="we", pady=3)
+            return cb
+
+        self.cb_api = row(1, "Аудиодрайвер", self.v_api)
+        self.cb_in = row(2, "Микрофон", self.v_in)
+        self.cb_out = row(3, "Выход (виртуальный кабель)", self.v_out)
+        self.cb_mon = row(4, "Слышать себя через", self.v_mon)
+        self.cb_api.bind("<<ComboboxSelected>>", lambda e: self._refresh_devices())
+        for cb in (self.cb_in, self.cb_out, self.cb_mon):
+            cb.bind("<<ComboboxSelected>>", lambda e: self._devices_changed())
+
+        ttk.Checkbutton(top, text="Включить прослушку (в наушники)", variable=self.v_mon_on,
+                        command=self._monitor_toggled).grid(row=5, column=1, sticky="w", pady=3)
+
+        ttk.Label(top, text="Режим обработки", style="Muted.TLabel").grid(row=1, column=2,
+                                                                          sticky="w", padx=(24, 8))
+        self.cb_q = ttk.Combobox(top, textvariable=self.v_quality, state="readonly", width=30,
+                                 values=[q[0] for q in QUALITIES])
+        self.cb_q.grid(row=1, column=3, sticky="we")
+        qkey = self.cfg.get("quality", "balanced")
+        self.v_quality.set(next(q[0] for q in QUALITIES if q[1] == qkey))
+        self.cb_q.bind("<<ComboboxSelected>>", lambda e: self._devices_changed())
+
+        ctl = ttk.Frame(top, style="Panel.TFrame")
+        ctl.grid(row=2, column=2, columnspan=2, rowspan=2, sticky="we", padx=(24, 0))
+        self.b_start = self._btn(ctl, "▶  Запустить", self._toggle_start, color=GOOD, fg="#0b1a12")
+        self.b_start.pack(side="left")
+        self.b_bypass = self._btn(ctl, "Эффект: ВКЛ", self._toggle_bypass)
+        self.b_bypass.pack(side="left", padx=6)
+        self.b_mute = self._btn(ctl, "Микрофон: ВКЛ", self._toggle_mute)
+        self.b_mute.pack(side="left")
+
+        meters = ttk.Frame(top, style="Panel.TFrame")
+        meters.grid(row=4, column=2, columnspan=2, rowspan=2, sticky="we", padx=(24, 0))
+        ttk.Label(meters, text="Вход", style="Muted.TLabel", width=6).grid(row=0, column=0)
+        ttk.Label(meters, text="Выход", style="Muted.TLabel", width=6).grid(row=1, column=0)
+        self.m_in = tk.Canvas(meters, height=12, width=330, bg=PANEL2, highlightthickness=0)
+        self.m_out = tk.Canvas(meters, height=12, width=330, bg=PANEL2, highlightthickness=0)
+        self.m_in.grid(row=0, column=1, pady=3)
+        self.m_out.grid(row=1, column=1, pady=3)
+        top.columnconfigure(1, weight=1)
+        top.columnconfigure(3, weight=1)
+
+        self.v_status = tk.StringVar(value="Остановлено")
+        self.lbl_status = tk.Label(top, textvariable=self.v_status, bg=PANEL, fg=MUTED,
+                                   font=FONT, anchor="w", justify="left", wraplength=1050)
+        self.lbl_status.grid(row=6, column=0, columnspan=4, sticky="we", pady=(8, 0))
+
+        # --- нижняя часть ---
+        bottom = ttk.Frame(self.root)
+        bottom.pack(fill="both", expand=True, padx=12, pady=(6, 12))
+
+        # пресеты
+        left = ttk.Frame(bottom, style="Panel.TFrame", padding=12)
+        left.pack(side="left", fill="both", padx=(0, 6))
+        ttk.Label(left, text="Голоса", style="H.TLabel").pack(anchor="w")
+        wrap = ttk.Frame(left, style="Panel.TFrame")
+        wrap.pack(fill="both", expand=True, pady=(8, 8))
+        self.p_canvas = tk.Canvas(wrap, bg=PANEL, highlightthickness=0, width=430)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.p_canvas.yview)
+        self.p_inner = tk.Frame(self.p_canvas, bg=PANEL)
+        self.p_inner.bind("<Configure>", lambda e: self.p_canvas.configure(
+            scrollregion=self.p_canvas.bbox("all")))
+        self.p_canvas.create_window((0, 0), window=self.p_inner, anchor="nw")
+        self.p_canvas.configure(yscrollcommand=sb.set)
+        self.p_canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.p_canvas.bind_all("<MouseWheel>", self._on_wheel)
+        pb = ttk.Frame(left, style="Panel.TFrame")
+        pb.pack(fill="x")
+        self._btn(pb, "💾 Сохранить как свой голос", self._save_preset).pack(side="left")
+        self._btn(pb, "🗑 Удалить свой", self._delete_preset).pack(side="left", padx=6)
+        self._build_preset_buttons()
+
+        # параметры
+        right = ttk.Frame(bottom, style="Panel.TFrame", padding=12)
+        right.pack(side="left", fill="both", expand=True, padx=(6, 0))
+        hdr = ttk.Frame(right, style="Panel.TFrame")
+        hdr.pack(fill="x")
+        ttk.Label(hdr, text="Настройка голоса", style="H.TLabel").pack(side="left")
+        self._btn(hdr, "Сбросить", self._reset_params).pack(side="right")
+        nb = ttk.Notebook(right)
+        nb.pack(fill="both", expand=True, pady=(8, 0))
+        tabs = {}
+        for name in ("Голос", "Эффекты", "Пространство", "Громкость"):
+            f = tk.Frame(nb, bg=PANEL, padx=8, pady=8)
+            nb.add(f, text=name)
+            tabs[name] = f
+
+        mf = tk.Frame(tabs["Голос"], bg=PANEL)
+        mf.pack(fill="x", pady=(0, 6))
+        tk.Label(mf, text="Тип синтеза:", bg=PANEL, fg=MUTED, font=FONT).pack(side="left")
+        self.v_mode = tk.StringVar(value=self.params["mode"])
+        for label, val in MODES:
+            ttk.Radiobutton(mf, text=label, value=val, variable=self.v_mode,
+                            command=self._mode_changed).pack(side="left", padx=8)
+
+        self.val_labels = {}
+        self.res = {}
+        grids = {}
+        for name, tab in tabs.items():
+            g = tk.Frame(tab, bg=PANEL)
+            g.pack(fill="both", expand=True)
+            g.columnconfigure(1, weight=1)
+            grids[name] = g
+        rows = {}
+        for key, label, lo, hi, res, tab in SLIDERS:
+            g = grids[tab]
+            r = rows.get(tab, 0)
+            rows[tab] = r + 1
+            tk.Label(g, text=label, bg=PANEL, fg=FG, font=FONT, anchor="w").grid(
+                row=r, column=0, sticky="w", pady=5, padx=(0, 10))
+            var = tk.DoubleVar(value=self.params[key])
+            s = ttk.Scale(g, from_=lo, to=hi, orient="horizontal", variable=var,
+                          command=lambda v, k=key: self._slider_changed(k))
+            s.grid(row=r, column=1, sticky="we", pady=5)
+            vl = tk.Label(g, text="", bg=PANEL, fg=ACCENT, font=FONT_B, width=7, anchor="e")
+            vl.grid(row=r, column=2, sticky="e")
+            self.vars[key] = var
+            self.val_labels[key] = vl
+            self.res[key] = res
+
+        hint = ("Горячие клавиши (работают в любой программе):  Ctrl+Alt+V — эффект вкл/выкл,  "
+                "Ctrl+Alt+M — заглушить микрофон,  Ctrl+Alt+← / → — сменить голос")
+        tk.Label(right, text=hint, bg=PANEL, fg=MUTED, font=("Segoe UI", 9), wraplength=600,
+                 justify="left").pack(fill="x", pady=(8, 0))
+
+    def _on_wheel(self, e):
+        w = self.root.winfo_containing(e.x_root, e.y_root)
+        while w is not None:
+            if w is self.p_canvas:
+                self.p_canvas.yview_scroll(int(-e.delta / 120), "units")
+                return
+            w = w.master
+
+    def _all_presets(self):
+        items = [(n, p, False) for n, p in BUILTIN_PRESETS.items()]
+        items += [(n, p, True) for n, p in self.custom.items()]
+        return items
+
+    def _build_preset_buttons(self):
+        for w in self.p_inner.winfo_children():
+            w.destroy()
+        self.preset_buttons = {}
+        cols = 3
+        for i, (name, _, custom) in enumerate(self._all_presets()):
+            text = ("★ " + name) if custom else name
+            b = tk.Button(self.p_inner, text=text, command=lambda n=name: self._select_preset(n),
+                          bg=PANEL2, fg=FG, activebackground=ACCENT, activeforeground="#fff",
+                          relief="flat", bd=0, font=FONT, cursor="hand2", width=15, height=2)
+            b.grid(row=i // cols, column=i % cols, padx=3, pady=3, sticky="we")
+            self.preset_buttons[name] = b
+        self._highlight_preset()
+        self.p_inner.update_idletasks()
+        self.p_canvas.configure(width=self.p_inner.winfo_reqwidth())
+
+    def _highlight_preset(self):
+        for name, b in self.preset_buttons.items():
+            b.configure(bg=ACCENT if name == self.current_preset else PANEL2)
+
+    # ------------------------------------------------------------ devices
+    def _refresh_hostapis(self):
+        apis = host_apis()
+        # WDM-KS часто нестабилен — убираем в конец
+        order = sorted(apis, key=lambda a: {"Windows WASAPI": 0, "MME": 1,
+                                            "Windows DirectSound": 2}.get(a, 3))
+        self.cb_api["values"] = order
+        saved = self.cfg.get("hostapi")
+        self.v_api.set(saved if saved in order else order[0])
+        self._refresh_devices(initial=True)
+
+    def _refresh_devices(self, initial=False):
+        api = self.v_api.get()
+        self.in_devs = list_devices(api, "input")
+        self.out_devs = list_devices(api, "output")
+        self.cb_in["values"] = [n for _, n in self.in_devs]
+        self.cb_out["values"] = [n for _, n in self.out_devs]
+        self.cb_mon["values"] = [n for _, n in self.out_devs]
+
+        def pick(var, devs, saved_name, fallback_idx):
+            names = [n for _, n in devs]
+            if saved_name in names:
+                var.set(saved_name)
+                return
+            for i, n in devs:
+                if i == fallback_idx:
+                    var.set(n)
+                    return
+            var.set(names[0] if names else "")
+
+        virt = find_virtual_output(self.out_devs)
+        d_in = default_device(api, "input")
+        d_out = default_device(api, "output")
+        pick(self.v_in, self.in_devs, self.cfg.get("input") if initial else None, d_in)
+        pick(self.v_out, self.out_devs, self.cfg.get("output") if initial else None,
+             virt if virt is not None else d_out)
+        pick(self.v_mon, self.out_devs, self.cfg.get("monitor") if initial else None, d_out)
+        self._update_cable_warning()
+        if not initial:
+            self._devices_changed()
+
+    def _update_cable_warning(self):
+        if find_virtual_output(self.out_devs) is None:
+            self.v_status.set("⚠ Виртуальный кабель не найден. Установите VB-CABLE "
+                              "(см. README.md), иначе Discord/Telegram не услышат изменённый "
+                              "голос. Сейчас можно проверить звук через прослушку.")
+            self.lbl_status.configure(fg=WARN)
+
+    def _dev_index(self, devs, name):
+        for i, n in devs:
+            if n == name:
+                return i
+        return None
+
+    def _devices_changed(self):
+        self._save_config()
+        if self.router.running:
+            self._start()
+
+    def _monitor_toggled(self):
+        self.router.set_monitor(self.v_mon_on.get())
+        self._save_config()
+        if self.router.running:
+            self._start()
+
+    # -------------------------------------------------------------- audio
+    def _quality_key(self):
+        return next(q[1] for q in QUALITIES if q[0] == self.v_quality.get())
+
+    def _start(self):
+        in_dev = self._dev_index(self.in_devs, self.v_in.get())
+        out_dev = self._dev_index(self.out_devs, self.v_out.get())
+        mon_dev = self._dev_index(self.out_devs, self.v_mon.get()) if self.v_mon_on.get() else None
+        if in_dev is None or out_dev is None:
+            messagebox.showerror("Ошибка", "Выберите микрофон и устройство вывода.")
+            return
+
+        try:
+            self.router.set_monitor(self.v_mon_on.get())
+            self.router.start(in_dev, out_dev, mon_dev, self._quality_key(), self.params)
+            self.router.engine.bypass = self.bypass
+            self.router.engine.mute = self.mute
+        except Exception as e:  # noqa: BLE001
+            self.v_status.set(f"Ошибка запуска: {e}")
+            self.lbl_status.configure(fg=BAD)
+            self.b_start.configure(text="▶  Запустить", bg=GOOD, fg="#0b1a12")
+            return
+        self.b_start.configure(text="■  Остановить", bg=BAD, fg="#fff")
+        out_name = self.v_out.get()
+        virt = find_virtual_output(self.out_devs)
+        if virt is not None and self._dev_index(self.out_devs, out_name) == virt:
+            tip = "В Discord/Telegram выберите микрофон «CABLE Output»."
+        else:
+            tip = ("Выход идёт не в виртуальный кабель — собеседники не услышат эффект. "
+                   "Выберите «CABLE Input» в поле «Выход».")
+        self.v_status.set(f"● Работает  •  {self.router.sr} Гц  •  задержка ≈ "
+                          f"{self.router.latency_ms():.0f} мс  •  {tip}")
+        self.lbl_status.configure(fg=GOOD if virt is not None else WARN)
+
+    def _toggle_start(self):
+        if self.router.running:
+            self.router.stop()
+            self.b_start.configure(text="▶  Запустить", bg=GOOD, fg="#0b1a12")
+            self.v_status.set("Остановлено")
+            self.lbl_status.configure(fg=MUTED)
+            self._update_cable_warning()
+        else:
+            self._start()
+
+    def _toggle_bypass(self):
+        self.bypass = not self.bypass
+        if self.router.engine:
+            self.router.engine.bypass = self.bypass
+        self.b_bypass.configure(text="Эффект: ВЫКЛ" if self.bypass else "Эффект: ВКЛ",
+                                bg=WARN if self.bypass else PANEL2,
+                                fg="#1a1200" if self.bypass else FG)
+
+    def _toggle_mute(self):
+        self.mute = not self.mute
+        if self.router.engine:
+            self.router.engine.mute = self.mute
+        self.b_mute.configure(text="Микрофон: ВЫКЛ" if self.mute else "Микрофон: ВКЛ",
+                              bg=BAD if self.mute else PANEL2)
+
+    # ------------------------------------------------------------- params
+    def _push_params(self):
+        if self.router.engine:
+            self.router.engine.set_params(self.params)
+
+    def _fmt(self, key, v):
+        res = self.res[key]
+        if key == "gate" and v <= -80:
+            return "выкл"
+        if (key == "lowcut" and v < 20) or (key == "highcut" and v >= 16000) or \
+                (key == "bits" and v >= 16) or (key == "downsample" and v <= 1):
+            return "выкл"
+        if res >= 1:
+            return f"{v:.0f}"
+        return f"{v:+.1f}" if key in ("pitch", "formant", "input_gain", "output_gain") \
+            else f"{v:.2f}"
+
+    def _slider_changed(self, key):
+        if self._loading:
+            return
+        res = self.res[key]
+        v = round(self.vars[key].get() / res) * res
+        v = int(round(v)) if key in ("bits", "downsample") else round(float(v), 4)
+        self.val_labels[key].configure(text=self._fmt(key, v))
+        if self.params.get(key) == v:
+            return
+        self.params[key] = v
+        self._push_params()
+        self._schedule_save()
+
+    def _mode_changed(self):
+        self.params["mode"] = self.v_mode.get()
+        self._push_params()
+        self._schedule_save()
+
+    def _apply_params_to_ui(self):
+        self._loading = True
+        for k, var in self.vars.items():
+            var.set(self.params[k])
+            self.val_labels[k].configure(text=self._fmt(k, self.params[k]))
+        self.v_mode.set(self.params["mode"])
+        self._loading = False
+
+    def _select_preset(self, name):
+        preset = BUILTIN_PRESETS.get(name)
+        if preset is None:
+            preset = self.custom.get(name, {})
+        # громкость и гейт пользователя сохраняем при смене голоса
+        keep = {k: self.params[k] for k in ("input_gain", "gate")}
+        self.params = dict(DEFAULT_PARAMS)
+        self.params.update(preset)
+        if "input_gain" not in preset:
+            self.params["input_gain"] = keep["input_gain"]
+        if "gate" not in preset:
+            self.params["gate"] = keep["gate"]
+        self.current_preset = name
+        self._apply_params_to_ui()
+        self._push_params()
+        self._highlight_preset()
+        self._save_config()
+
+    def _step_preset(self, d):
+        names = [n for n, _, _ in self._all_presets()]
+        i = names.index(self.current_preset) if self.current_preset in names else 0
+        self._select_preset(names[(i + d) % len(names)])
+
+    def _reset_params(self):
+        self._select_preset("Без эффекта")
+
+    def _save_preset(self):
+        name = simpledialog.askstring("Свой голос", "Название нового голоса:", parent=self.root)
+        if not name:
+            return
+        name = name.strip()
+        if name in BUILTIN_PRESETS:
+            messagebox.showerror("Ошибка", "Такое имя уже занято встроенным голосом.")
+            return
+        diff = {k: v for k, v in self.params.items() if DEFAULT_PARAMS.get(k) != v}
+        self.custom[name] = diff
+        self.current_preset = name
+        self._build_preset_buttons()
+        self._save_config()
+
+    def _delete_preset(self):
+        if self.current_preset not in self.custom:
+            messagebox.showinfo("Удаление", "Выберите свой голос (со звёздочкой ★), "
+                                            "чтобы удалить его.")
+            return
+        if messagebox.askyesno("Удаление", f"Удалить голос «{self.current_preset}»?"):
+            del self.custom[self.current_preset]
+            self.current_preset = "Без эффекта"
+            self._build_preset_buttons()
+            self._select_preset("Без эффекта")
+
+    # ------------------------------------------------------------- config
+    def _schedule_save(self):
+        if getattr(self, "_save_job", None):
+            self.root.after_cancel(self._save_job)
+        self._save_job = self.root.after(800, self._save_config)
+
+    def _save_config(self):
+        self._save_job = None
+        cfg = {
+            "hostapi": self.v_api.get(),
+            "input": self.v_in.get(),
+            "output": self.v_out.get(),
+            "monitor": self.v_mon.get(),
+            "monitor_on": self.v_mon_on.get(),
+            "quality": self._quality_key(),
+            "preset": self.current_preset,
+            "params": self.params,
+            "custom_presets": self.custom,
+        }
+        try:
+            with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # --------------------------------------------------------------- loop
+    def _draw_meter(self, canvas, db):
+        canvas.delete("all")
+        w = int(canvas["width"])
+        frac = max(0.0, min(1.0, (db + 60.0) / 60.0))
+        color = GOOD if db < -12 else (WARN if db < -3 else BAD)
+        canvas.create_rectangle(0, 0, int(w * frac), 12, fill=color, width=0)
+
+    def _tick(self):
+        e = self.router.engine if self.router.running else None
+        self._draw_meter(self.m_in, e.in_level if e else -90)
+        self._draw_meter(self.m_out, e.out_level if e else -90)
+        try:
+            while True:
+                ev = self.hotkeys.events.get_nowait()
+                if ev == "toggle":
+                    self._toggle_bypass()
+                elif ev == "mute":
+                    self._toggle_mute()
+                elif ev == "next":
+                    self._step_preset(1)
+                elif ev == "prev":
+                    self._step_preset(-1)
+        except queue.Empty:
+            pass
+        self.root.after(60, self._tick)
+
+    def _on_close(self):
+        self._save_config()
+        self.router.stop()
+        self.hotkeys.stop()
+        self.root.destroy()
+
+
+def main():
+    try:
+        import ctypes
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except Exception:  # noqa: BLE001
+        pass
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
