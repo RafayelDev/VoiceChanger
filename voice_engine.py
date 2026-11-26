@@ -9,6 +9,8 @@
 import numpy as np
 from scipy.signal import butter, sosfilt, sosfilt_zi, lfilter
 
+from noise_suppressor import VoiceIsolator
+
 TWO_PI = 2.0 * np.pi
 
 DEFAULT_PARAMS = {
@@ -302,8 +304,10 @@ class VoiceEngine:
         self._lp = (None, None, None)
         self.in_level = -90.0
         self.out_level = -90.0
-        # задержка: окно минус шаг
-        self.latency_samples = n_fft - hop
+        # шумоподавление + фильтр «только мой голос» (стоит первым в цепочке)
+        self.iso = VoiceIsolator(sr, lookahead=2 if quality == "low_latency" else 4)
+        # задержка: окно минус шаг + шумоподавление
+        self.latency_samples = n_fft - hop + self.iso.latency_samples
 
     def set_params(self, params):
         p = dict(DEFAULT_PARAMS)
@@ -348,11 +352,14 @@ class VoiceEngine:
         n = len(x)
         x = x * db_to_lin(p["input_gain"])
         self.in_level = rms_db(x)
+        # работает всегда (и при выключенном эффекте), задержка постоянная
+        x = self.iso.process(x)
 
         if self.bypass:
             y = x
         else:
-            y = self._gate(x, p["gate"])
+            # простой гейт нужен, только если шумоподавление выключено
+            y = x if self.iso.active else self._gate(x, p["gate"])
             y = self.core.process(y, p)
 
             if p["ring_mix"] > 0.0:

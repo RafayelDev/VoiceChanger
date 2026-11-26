@@ -8,6 +8,7 @@ from tkinter import ttk, messagebox, simpledialog
 from audio_router import (AudioRouter, host_apis, list_devices, default_device,
                           find_virtual_output)
 from hotkeys import GlobalHotkeys
+from noise_suppressor import rnnoise_available
 from presets import BUILTIN_PRESETS
 from voice_engine import DEFAULT_PARAMS
 
@@ -52,7 +53,7 @@ SLIDERS = [
     ("reverb_damp", "Реверберация: глухость", 0, 1, 0.01, "Пространство"),
     ("input_gain", "Усиление микрофона (дБ)", -12, 24, 0.5, "Громкость"),
     ("output_gain", "Громкость выхода (дБ)", -24, 12, 0.5, "Громкость"),
-    ("gate", "Шумовой гейт (дБ, -80 = выкл)", -80, -20, 1, "Громкость"),
+    ("gate", "Простой гейт (если шумоподавление выкл.)", -80, -20, 1, "Громкость"),
 ]
 
 MODES = [("Обычный", "normal"), ("Робот", "robot"), ("Шёпот", "whisper")]
@@ -76,6 +77,9 @@ class App:
         self.params = dict(DEFAULT_PARAMS)
         self.params.update(self.cfg.get("params", {}))
         self.custom = self.cfg.get("custom_presets", {})
+        self.denoise = {"enabled": True, "strength": 1.0, "focus": True, "strictness": 0.65,
+                        "my_level": -35.0, "level_floor": -60.0}
+        self.denoise.update(self.cfg.get("denoise", {}))
         self.current_preset = self.cfg.get("preset", "Без эффекта")
         self.vars = {}
         self._loading = False
@@ -88,8 +92,9 @@ class App:
         self._style()
         self._build()
         root.update_idletasks()
-        root.minsize(root.winfo_reqwidth(), min(root.winfo_reqheight(),
-                                                root.winfo_screenheight() - 80))
+        h = min(root.winfo_reqheight(), root.winfo_screenheight() - 90)
+        root.minsize(root.winfo_reqwidth(), min(h, 600))
+        root.geometry(f"{root.winfo_reqwidth()}x{h}+20+10")
         self._refresh_hostapis()
         self._apply_params_to_ui()
         self._highlight_preset()
@@ -204,6 +209,9 @@ class App:
                                    font=FONT, anchor="w", justify="left", wraplength=1050)
         self.lbl_status.grid(row=6, column=0, columnspan=4, sticky="we", pady=(8, 0))
 
+        # --- шумоподавление ---
+        self._build_noise_panel()
+
         # --- нижняя часть ---
         bottom = ttk.Frame(self.root)
         bottom.pack(fill="both", expand=True, padx=12, pady=(6, 12))
@@ -282,6 +290,118 @@ class App:
                 "Ctrl+Alt+M — заглушить микрофон,  Ctrl+Alt+← / → — сменить голос")
         tk.Label(right, text=hint, bg=PANEL, fg=MUTED, font=("Segoe UI", 9), wraplength=600,
                  justify="left").pack(fill="x", pady=(8, 0))
+
+    def _build_noise_panel(self):
+        dn = self.denoise
+        box = ttk.Frame(self.root, style="Panel.TFrame", padding=(12, 8))
+        box.pack(fill="x", padx=12, pady=6)
+        self.v_dn_on = tk.BooleanVar(value=dn["enabled"])
+        self.v_focus_on = tk.BooleanVar(value=dn["focus"])
+        self.v_dn_strength = tk.DoubleVar(value=dn["strength"])
+        self.v_focus_strict = tk.DoubleVar(value=dn["strictness"])
+
+        ttk.Checkbutton(box, text="Убрать шум (нейросеть RNNoise)", variable=self.v_dn_on,
+                        command=self._denoise_changed).grid(row=0, column=0, sticky="w")
+        ttk.Label(box, text="Сила", style="Muted.TLabel").grid(row=0, column=1, padx=(16, 8))
+        ttk.Scale(box, from_=0, to=1, variable=self.v_dn_strength,
+                  command=lambda v: self._denoise_changed()).grid(row=0, column=2, sticky="we")
+        self.lbl_dn_strength = tk.Label(box, bg=PANEL, fg=ACCENT, font=FONT_B, width=5, anchor="e")
+        self.lbl_dn_strength.grid(row=0, column=3)
+
+        ttk.Checkbutton(box, text="Только мой голос (глушить чужие голоса)",
+                        variable=self.v_focus_on,
+                        command=self._denoise_changed).grid(row=1, column=0, sticky="w", pady=(4, 0))
+        ttk.Label(box, text="Строгость", style="Muted.TLabel").grid(row=1, column=1, padx=(16, 8),
+                                                                    pady=(4, 0))
+        ttk.Scale(box, from_=0, to=1, variable=self.v_focus_strict,
+                  command=lambda v: self._denoise_changed()).grid(row=1, column=2, sticky="we",
+                                                                  pady=(4, 0))
+        self.lbl_focus_strict = tk.Label(box, bg=PANEL, fg=ACCENT, font=FONT_B, width=5, anchor="e")
+        self.lbl_focus_strict.grid(row=1, column=3, pady=(4, 0))
+
+        self.b_calib = self._btn(box, "🎙 Настроить под мой голос", self._calibrate)
+        self.b_calib.grid(row=0, column=4, padx=(24, 0), sticky="we")
+        self.lbl_voice = tk.Label(box, text="● Остановлено", bg=PANEL, fg=MUTED, font=FONT_B,
+                                  anchor="w")
+        self.lbl_voice.grid(row=1, column=4, padx=(24, 0), sticky="w", pady=(4, 0))
+
+        if rnnoise_available():
+            hint = ("Нейросеть убирает фон: вентилятор, клавиатуру, улицу, музыку. «Только мой голос» "
+                    "пропускает речь, звучащую громко у вашего микрофона, и глушит людей подальше. "
+                    "Один раз нажмите «Настроить» и скажите фразу обычным голосом.")
+            color = MUTED
+        else:
+            hint = ("⚠ Нейросеть RNNoise не найдена — работает упрощённый режим. "
+                    "Установите: python -m pip install pyrnnoise")
+            color = WARN
+        self.lbl_dn_hint = tk.Label(box, text=hint, bg=PANEL, fg=color, font=("Segoe UI", 9),
+                                    anchor="w", justify="left", wraplength=1000)
+        self.lbl_dn_hint.grid(row=2, column=0, columnspan=5, sticky="we", pady=(6, 0))
+        box.columnconfigure(2, weight=1)
+        self._update_denoise_labels()
+
+    def _update_denoise_labels(self):
+        self.lbl_dn_strength.configure(text=f"{self.v_dn_strength.get() * 100:.0f}%")
+        self.lbl_focus_strict.configure(text=f"{self.v_focus_strict.get() * 100:.0f}%")
+
+    def _denoise_changed(self):
+        self.denoise.update(enabled=self.v_dn_on.get(), focus=self.v_focus_on.get(),
+                            strength=round(self.v_dn_strength.get(), 2),
+                            strictness=round(self.v_focus_strict.get(), 2))
+        self._update_denoise_labels()
+        self._push_denoise()
+        self._schedule_save()
+
+    def _push_denoise(self):
+        iso = self.router.engine.iso if self.router.engine else None
+        if iso is None:
+            return
+        iso.enabled = self.denoise["enabled"]
+        iso.focus = self.denoise["focus"]
+        iso.strength = self.denoise["strength"]
+        iso.strictness = self.denoise["strictness"]
+
+    def _calibrate(self):
+        if not self.router.running:
+            messagebox.showinfo("Настройка под голос", "Сначала нажмите «▶ Запустить», "
+                                                       "потом нажмите эту кнопку и говорите.")
+            return
+        self.router.engine.iso.start_calibration(4.0)
+        self.b_calib.configure(bg=WARN, fg="#1a1200")
+
+    def _tick_denoise(self, e):
+        iso = e.iso if e else None
+        if iso is None:
+            self.lbl_voice.configure(text="● Остановлено", fg=MUTED)
+            return
+        prog = iso.calib_progress
+        if prog is not None:
+            left = max(1, int(round(4.0 * (1.0 - prog) + 0.49)))
+            self.b_calib.configure(text=f"🗣 Говорите обычным голосом… {left}")
+        elif iso.calib_result is not None:
+            kind, lvl = iso.calib_result
+            iso.calib_result = None
+            self.b_calib.configure(text="🎙 Настроить под мой голос", bg=PANEL2, fg=FG)
+            if kind == "ok":
+                self.denoise["my_level"] = round(lvl, 1)
+                self.denoise["level_floor"] = round(iso.level_floor, 1)
+                self._save_config()
+                self.lbl_dn_hint.configure(
+                    text=f"✓ Готово: программа запомнила ваш голос ({lvl:.0f} дБ). Речь заметно "
+                         "тише этой — чужая и будет заглушена. Слишком режет вас — уменьшите "
+                         "«Строгость»; слышно других — увеличьте.", fg=GOOD)
+            else:
+                self.lbl_dn_hint.configure(
+                    text="✗ Не услышал речь. Нажмите «Настроить» ещё раз и говорите все 4 секунды "
+                         "обычным голосом.", fg=BAD)
+        if not (self.denoise["focus"] or self.denoise["enabled"]):
+            self.lbl_voice.configure(text="● Шумоподавление выключено", fg=MUTED)
+        elif iso.state_label == "me":
+            self.lbl_voice.configure(text="● Говорите вы — пропускаю", fg=GOOD)
+        elif iso.state_label == "other" and self.denoise["focus"]:
+            self.lbl_voice.configure(text="● Чужой голос — глушу", fg=BAD)
+        else:
+            self.lbl_voice.configure(text="● Тишина", fg=MUTED)
 
     def _on_wheel(self, e):
         w = self.root.winfo_containing(e.x_root, e.y_root)
@@ -398,6 +518,10 @@ class App:
             self.router.start(in_dev, out_dev, mon_dev, self._quality_key(), self.params)
             self.router.engine.bypass = self.bypass
             self.router.engine.mute = self.mute
+            iso = self.router.engine.iso
+            iso.my_level = float(self.denoise["my_level"])
+            iso.level_floor = float(self.denoise["level_floor"])
+            self._push_denoise()
         except Exception as e:  # noqa: BLE001
             self.v_status.set(f"Ошибка запуска: {e}")
             self.lbl_status.configure(fg=BAD)
@@ -542,6 +666,9 @@ class App:
 
     def _save_config(self):
         self._save_job = None
+        if self.router.engine is not None:
+            # программа подстраивается под вашу громкость — запоминаем
+            self.denoise["my_level"] = round(float(self.router.engine.iso.my_level), 1)
         cfg = {
             "hostapi": self.v_api.get(),
             "input": self.v_in.get(),
@@ -552,6 +679,7 @@ class App:
             "preset": self.current_preset,
             "params": self.params,
             "custom_presets": self.custom,
+            "denoise": self.denoise,
         }
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -571,6 +699,7 @@ class App:
         e = self.router.engine if self.router.running else None
         self._draw_meter(self.m_in, e.in_level if e else -90)
         self._draw_meter(self.m_out, e.out_level if e else -90)
+        self._tick_denoise(e)
         try:
             while True:
                 ev = self.hotkeys.events.get_nowait()
