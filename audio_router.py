@@ -163,6 +163,8 @@ class AudioRouter:
             raise
 
     def stop(self):
+        if self.engine is not None:
+            self.engine.iso.close()   # останавливаем поток распознавания голоса
         for s in self.streams:
             try:
                 s.stop()

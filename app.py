@@ -2,6 +2,7 @@
 import json
 import os
 import queue
+import threading
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
 
@@ -9,6 +10,7 @@ from audio_router import (AudioRouter, host_apis, list_devices, default_device,
                           find_virtual_output)
 from hotkeys import GlobalHotkeys
 from noise_suppressor import rnnoise_available
+import speaker_id
 from presets import BUILTIN_PRESETS
 from voice_engine import DEFAULT_PARAMS
 
@@ -78,8 +80,11 @@ class App:
         self.params.update(self.cfg.get("params", {}))
         self.custom = self.cfg.get("custom_presets", {})
         self.denoise = {"enabled": True, "strength": 1.0, "focus": True, "strictness": 0.65,
-                        "my_level": -35.0, "level_floor": -60.0}
+                        "my_level": -35.0, "level_floor": -60.0, "speaker": True}
         self.denoise.update(self.cfg.get("denoise", {}))
+        self.denoise.setdefault("speaker", True)
+        self.profile = speaker_id.load_profile()   # «отпечаток» вашего голоса
+        self.recognizer = None                     # нейросеть грузится при первом запуске
         self.current_preset = self.cfg.get("preset", "Без эффекта")
         self.vars = {}
         self._loading = False
@@ -327,18 +332,66 @@ class App:
 
         if rnnoise_available():
             hint = ("Нейросеть убирает фон: вентилятор, клавиатуру, улицу, музыку. «Только мой голос» "
-                    "пропускает речь, звучащую громко у вашего микрофона, и глушит людей подальше. "
-                    "Один раз нажмите «Настроить» и скажите фразу обычным голосом.")
+                    "глушит людей подальше от микрофона. «Записать мой голос» — нейросеть запомнит "
+                    "ваш тембр и будет глушить чужие голоса, даже громкие.")
             color = MUTED
         else:
             hint = ("⚠ Нейросеть RNNoise не найдена — работает упрощённый режим. "
                     "Установите: python -m pip install pyrnnoise")
             color = WARN
+        # распознавание вашего голоса нейросетью
+        self.v_spk_on = tk.BooleanVar(value=self.denoise["speaker"])
+        ttk.Checkbutton(box, text="Узнавать мой голос (нейросеть CAM++)", variable=self.v_spk_on,
+                        command=self._denoise_changed).grid(row=2, column=0, sticky="w", pady=(4, 0))
+        self.lbl_spk = tk.Label(box, text="", bg=PANEL, fg=MUTED, font=FONT, anchor="w")
+        self.lbl_spk.grid(row=2, column=1, columnspan=3, sticky="w", padx=(16, 0), pady=(4, 0))
+        self.b_enroll = self._btn(box, "🎤 Записать мой голос", self._open_enroll)
+        self.b_enroll.grid(row=2, column=4, padx=(24, 0), sticky="we", pady=(4, 0))
+        self._update_spk_status()
+
         self.lbl_dn_hint = tk.Label(box, text=hint, bg=PANEL, fg=color, font=("Segoe UI", 9),
                                     anchor="w", justify="left", wraplength=1000)
-        self.lbl_dn_hint.grid(row=2, column=0, columnspan=5, sticky="we", pady=(6, 0))
+        self.lbl_dn_hint.grid(row=3, column=0, columnspan=5, sticky="we", pady=(6, 0))
         box.columnconfigure(2, weight=1)
         self._update_denoise_labels()
+
+    def _update_spk_status(self):
+        p = self.profile
+        if not speaker_id.sherpa_available():
+            self.lbl_spk.configure(text="⚠ нужна библиотека: python -m pip install sherpa-onnx",
+                                   fg=WARN)
+        elif p is None:
+            self.lbl_spk.configure(text="Голос ещё не записан — нажмите «Записать мой голос»",
+                                   fg=WARN)
+        else:
+            self.lbl_spk.configure(text=f"✓ Голос записан {p.get('created', '')} "
+                                        f"({p.get('seconds', 0):.0f} с речи)", fg=GOOD)
+        self.b_enroll.configure(text="🎤 Перезаписать голос" if p else "🎤 Записать мой голос")
+
+    def _get_recognizer(self):
+        if self.recognizer is None:
+            self.recognizer = speaker_id.SpeakerRecognizer()
+        return self.recognizer
+
+    def _attach_speaker(self):
+        """Подключает распознавание голоса к работающему движку."""
+        iso = self.router.engine.iso if self.router.engine else None
+        if iso is None:
+            return
+        if self.profile is None or not self.denoise["speaker"] or not speaker_id.model_available():
+            iso.close()
+            return
+        try:
+            rec = self._get_recognizer()
+        except Exception as e:  # noqa: BLE001
+            self.lbl_spk.configure(text=f"⚠ Нейросеть не загрузилась: {e}", fg=BAD)
+            return
+        iso.close()
+        iso.speaker = speaker_id.LiveSpeakerCheck(rec, self.profile)
+        iso.speaker.set_strictness(self.denoise["strictness"])
+
+    def _open_enroll(self):
+        EnrollDialog(self)
 
     def _update_denoise_labels(self):
         self.lbl_dn_strength.configure(text=f"{self.v_dn_strength.get() * 100:.0f}%")
@@ -347,7 +400,8 @@ class App:
     def _denoise_changed(self):
         self.denoise.update(enabled=self.v_dn_on.get(), focus=self.v_focus_on.get(),
                             strength=round(self.v_dn_strength.get(), 2),
-                            strictness=round(self.v_focus_strict.get(), 2))
+                            strictness=round(self.v_focus_strict.get(), 2),
+                            speaker=self.v_spk_on.get())
         self._update_denoise_labels()
         self._push_denoise()
         self._schedule_save()
@@ -360,6 +414,11 @@ class App:
         iso.focus = self.denoise["focus"]
         iso.strength = self.denoise["strength"]
         iso.strictness = self.denoise["strictness"]
+        iso.spk_enabled = self.denoise["speaker"]
+        if self.denoise["speaker"] and iso.speaker is None and self.profile is not None:
+            self._attach_speaker()
+        if iso.speaker is not None:
+            iso.speaker.set_strictness(self.denoise["strictness"])
 
     def _calibrate(self):
         if not self.router.running:
@@ -397,9 +456,13 @@ class App:
         if not (self.denoise["focus"] or self.denoise["enabled"]):
             self.lbl_voice.configure(text="● Шумоподавление выключено", fg=MUTED)
         elif iso.state_label == "me":
-            self.lbl_voice.configure(text="● Говорите вы — пропускаю", fg=GOOD)
+            text = "● Это вы (узнал) — пропускаю" if iso.spk_label == "me" \
+                else "● Говорите вы — пропускаю"
+            self.lbl_voice.configure(text=text, fg=GOOD)
         elif iso.state_label == "other" and self.denoise["focus"]:
-            self.lbl_voice.configure(text="● Чужой голос — глушу", fg=BAD)
+            text = "● Чужой голос (нейросеть) — глушу" if iso.spk_label == "other" \
+                else "● Чужой голос — глушу"
+            self.lbl_voice.configure(text=text, fg=BAD)
         else:
             self.lbl_voice.configure(text="● Тишина", fg=MUTED)
 
@@ -521,6 +584,7 @@ class App:
             iso = self.router.engine.iso
             iso.my_level = float(self.denoise["my_level"])
             iso.level_floor = float(self.denoise["level_floor"])
+            self._attach_speaker()
             self._push_denoise()
         except Exception as e:  # noqa: BLE001
             self.v_status.set(f"Ошибка запуска: {e}")
@@ -720,6 +784,218 @@ class App:
         self.router.stop()
         self.hotkeys.stop()
         self.root.destroy()
+
+
+ENROLL_TEXT = (
+    "Привет! Сейчас я записываю свой голос, чтобы программа узнавала меня и не пропускала "
+    "чужие голоса. Я говорю обычным голосом, так же, как разговариваю с друзьями в Discord. "
+    "Сегодня я хочу поиграть, обсудить новости и просто пообщаться.\n\n"
+    "Раз, два, три, четыре, пять, шесть, семь, восемь, девять, десять. "
+    "Съешь же ещё этих мягких французских булок, да выпей чаю. "
+    "Широкая электрификация южных губерний даст мощный толчок подъёму сельского хозяйства.\n\n"
+    "Если текст закончился, а полоса ещё не заполнилась — просто расскажите, "
+    "как прошёл ваш день."
+)
+
+
+class EnrollDialog:
+    """Окно записи голоса: вы читаете текст, программа строит «отпечаток» голоса."""
+
+    def __init__(self, app):
+        self.app = app
+        self.iso = None
+        self.recording = False
+        self._job = None
+        w = self.win = tk.Toplevel(app.root)
+        w.title("Запись вашего голоса")
+        w.configure(bg=PANEL)
+        w.transient(app.root)
+        w.resizable(False, False)
+        w.protocol("WM_DELETE_WINDOW", self.close)
+        pad = {"padx": 18}
+        tk.Label(w, text="Запись вашего голоса", bg=PANEL, fg=FG, font=FONT_H).pack(
+            anchor="w", pady=(16, 4), **pad)
+        tk.Label(w, text="Нажмите «Начать запись» и прочитайте текст вслух — обычным голосом, "
+                         "на обычном расстоянии от микрофона, как в звонке. Нужно около 20 секунд "
+                         "речи. Паузы не считаются.",
+                 bg=PANEL, fg=MUTED, font=FONT, wraplength=620, justify="left").pack(anchor="w", **pad)
+        tk.Label(w, text=ENROLL_TEXT, bg=PANEL2, fg=FG, font=("Segoe UI", 12), wraplength=600,
+                 justify="left", padx=14, pady=12).pack(fill="x", pady=12, **pad)
+        self.bar = tk.Canvas(w, height=14, width=620, bg=PANEL2, highlightthickness=0)
+        self.bar.pack(**pad)
+        self.v_status = tk.StringVar(value="Готово к записи.")
+        self.lbl = tk.Label(w, textvariable=self.v_status, bg=PANEL, fg=MUTED, font=FONT_B,
+                            wraplength=620, justify="left")
+        self.lbl.pack(anchor="w", pady=(8, 0), **pad)
+        btns = tk.Frame(w, bg=PANEL)
+        btns.pack(fill="x", pady=16, **pad)
+        self.b_rec = app._btn(btns, "● Начать запись", self.start, color=GOOD, fg="#0b1a12")
+        self.b_rec.pack(side="left")
+        self.b_done = app._btn(btns, "✓ Готово", self.finish, state="disabled")
+        self.b_done.pack(side="left", padx=6)
+        if app.profile is not None:
+            app._btn(btns, "🗑 Удалить мой голос", self.delete).pack(side="left")
+        app._btn(btns, "Закрыть", self.close).pack(side="right")
+        w.grab_set()
+
+    def _status(self, text, color=MUTED):
+        self.v_status.set(text)
+        self.lbl.configure(fg=color)
+
+    def _draw(self, frac):
+        self.bar.delete("all")
+        self.bar.create_rectangle(0, 0, int(620 * max(0.0, min(1.0, frac))), 14, fill=ACCENT, width=0)
+
+    # --- шаг 0: нейросеть на месте?
+    def start(self):
+        if self.recording:
+            return self.cancel()
+        if not speaker_id.sherpa_available():
+            self._status("Не установлена библиотека sherpa-onnx. Выполните в терминале: "
+                         "python -m pip install sherpa-onnx", BAD)
+            return
+        if not speaker_id.model_available():
+            ok = messagebox.askyesno(
+                "Нейросеть распознавания голоса",
+                "Для распознавания голоса нужна нейросеть CAM++ (файл 28 МБ).\n\n"
+                "Скачать её с официальной страницы проекта sherpa-onnx на GitHub?",
+                parent=self.win)
+            if ok:
+                self._download()
+            return
+        if not self.app.router.running:
+            self.app._start()
+            if not self.app.router.running:
+                self._status("Не удалось запустить звук — проверьте микрофон в главном окне.", BAD)
+                return
+        try:
+            self.app._get_recognizer()
+        except Exception as e:  # noqa: BLE001
+            self._status(f"Нейросеть не загрузилась: {e}", BAD)
+            return
+        self.iso = self.app.router.engine.iso
+        self.iso.start_enroll()
+        self.recording = True
+        self.b_rec.configure(text="✕ Отменить", bg=BAD, fg="#fff")
+        self._status("🔴 Идёт запись — читайте текст вслух…", WARN)
+        self._poll()
+
+    def _download(self):
+        state = {"p": 0.0, "done": False, "err": None}
+
+        def work():
+            try:
+                speaker_id.download_model(lambda f: state.__setitem__("p", f))
+                state["done"] = True
+            except Exception as e:  # noqa: BLE001
+                state["err"] = str(e)
+
+        threading.Thread(target=work, daemon=True).start()
+        self.b_rec.configure(state="disabled")
+
+        def poll():
+            if state["err"]:
+                self.b_rec.configure(state="normal")
+                self._status(f"Не удалось скачать: {state['err']}", BAD)
+            elif state["done"]:
+                self.b_rec.configure(state="normal")
+                self._draw(0)
+                self._status("Нейросеть скачана. Нажмите «Начать запись».", GOOD)
+            else:
+                self._draw(state["p"])
+                self._status(f"Скачиваю нейросеть… {state['p'] * 100:.0f}%")
+                self.win.after(150, poll)
+        poll()
+
+    # --- шаг 1: запись
+    def _poll(self):
+        if not self.recording:
+            return
+        e = self.app.router.engine
+        if not self.app.router.running or e is None or e.iso is not self.iso:
+            self.recording = False
+            self.b_rec.configure(text="● Начать запись", bg=GOOD, fg="#0b1a12")
+            self._status("Запись прервана: звук был перезапущен. Начните заново.", BAD)
+            return
+        secs = self.iso.enroll_seconds
+        self._draw(secs / speaker_id.ENROLL_SECONDS)
+        self._status(f"🔴 Идёт запись — читайте текст вслух…  Речи записано: "
+                     f"{secs:.0f} из {speaker_id.ENROLL_SECONDS:.0f} с", WARN)
+        if secs >= speaker_id.ENROLL_MIN_SECONDS:
+            self.b_done.configure(state="normal")
+        if secs >= speaker_id.ENROLL_SECONDS:
+            self.finish()
+            return
+        self._job = self.win.after(100, self._poll)
+
+    def cancel(self):
+        if self.recording and self.iso is not None:
+            self.iso.stop_enroll()
+        self.recording = False
+        self.b_rec.configure(text="● Начать запись", bg=GOOD, fg="#0b1a12")
+        self.b_done.configure(state="disabled")
+        self._draw(0)
+        self._status("Запись отменена.")
+
+    # --- шаг 2: строим отпечаток голоса
+    def finish(self):
+        if not self.recording:
+            return
+        frames = self.iso.stop_enroll()
+        self.recording = False
+        self.b_rec.configure(text="● Начать запись", bg=GOOD, fg="#0b1a12", state="disabled")
+        self.b_done.configure(state="disabled")
+        self._status("Нейросеть изучает ваш голос…")
+        state = {"res": None, "done": False, "err": None}
+
+        def work():
+            try:
+                state["res"] = speaker_id.build_profile(self.app._get_recognizer(), frames)
+            except Exception as e:  # noqa: BLE001
+                state["err"] = str(e)
+            state["done"] = True
+
+        threading.Thread(target=work, daemon=True).start()
+
+        def poll():
+            if not state["done"]:
+                self.win.after(100, poll)
+                return
+            self.b_rec.configure(state="normal")
+            p = state["res"]
+            if state["err"] or p is None:
+                self._status(state["err"] or "Слишком мало речи. Запишите ещё раз — нужно хотя бы "
+                                             f"{speaker_id.ENROLL_MIN_SECONDS:.0f} с.", BAD)
+                return
+            speaker_id.save_profile(p)
+            self.app.profile = p
+            self.app._update_spk_status()
+            self.app._attach_speaker()
+            q = p["self_score"]
+            quality = ("отличное" if q >= 0.6 else "хорошее" if q >= 0.5
+                       else "так себе — лучше перезаписать в тишине")
+            self._status(f"✓ Готово! Голос запомнен ({p['seconds']:.0f} с речи), качество записи: "
+                         f"{quality}. Теперь программа узнаёт вас и глушит чужие голоса.", GOOD)
+        poll()
+
+    def delete(self):
+        if messagebox.askyesno("Удаление", "Удалить запись вашего голоса?", parent=self.win):
+            speaker_id.delete_profile()
+            self.app.profile = None
+            if self.app.router.engine is not None:
+                self.app.router.engine.iso.close()
+            self.app._update_spk_status()
+            self._status("Запись голоса удалена.")
+
+    def close(self):
+        if self.recording and self.iso is not None:
+            self.iso.stop_enroll()
+        self.recording = False
+        try:
+            self.win.grab_release()
+        except tk.TclError:
+            pass
+        self.win.destroy()
 
 
 def main():

@@ -2,3 +2,4 @@ numpy>=1.26
 scipy>=1.11
 sounddevice>=0.4.6
 pyrnnoise>=0.4.6
+sherpa-onnx>=1.12

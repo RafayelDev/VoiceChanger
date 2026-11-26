@@ -25,6 +25,8 @@ HOLD_FRAMES = 45       # 450 мс удержания между словами
 LOOKAHEAD = 4          # 40 мс заглядывания вперёд (в режиме «Низкая задержка» — 20 мс)
 TALK_FRAMES = 300      # 3 с после вашей речи фильтр мягче к вашим тихим словам
 TALK_BONUS = 5.0       # дБ
+SPK_BONUS = 8.0        # дБ: насколько мягче фильтр, когда нейросеть узнала вас
+PAUSE_FRAMES = 20      # 0.2 с тишины = новая фраза (как в speaker_id)
 RNN_DELAY = 2          # RNNoise сама задерживает звук на 2 кадра (измерено)
 
 
@@ -94,6 +96,14 @@ class VoiceIsolator:
         self._gain = 0.0
         self._noise_floor = -70.0
 
+        # распознавание голоса нейросетью (speaker_id.LiveSpeakerCheck)
+        self.speaker = None
+        self.spk_enabled = True
+        self.spk_label = None          # "me" | "other" | None — решение для текущей фразы
+        self._utt = 0                  # номер фразы
+        self._sil = PAUSE_FRAMES
+        self._enroll = None            # кадры речи во время записи голоса
+
         # для окна программы
         self.vad = 0.0
         self.state_label = "silence"   # silence | me | other
@@ -113,6 +123,23 @@ class VoiceIsolator:
     @property
     def active(self):
         return self.enabled or self.focus
+
+    def close(self):
+        if self.speaker is not None:
+            self.speaker.close()
+            self.speaker = None
+
+    # -------------------------------------------------------- запись голоса
+    def start_enroll(self):
+        self._enroll = []
+
+    def stop_enroll(self):
+        frames, self._enroll = self._enroll or [], None
+        return frames
+
+    @property
+    def enroll_seconds(self):
+        return len(self._enroll) / 100.0 if self._enroll is not None else 0.0
 
     # ---------------------------------------------------------- калибровка
     def start_calibration(self, seconds=4.0):
@@ -170,6 +197,26 @@ class VoiceIsolator:
         if self._calib_left > 0:
             self._calib_step(vad, lvl)
 
+        speech = vad > 0.5
+        # фразы: после 0.2 с тишины начинается новая фраза
+        if speech:
+            if self._sil >= PAUSE_FRAMES:
+                self._utt += 1
+            self._sil = 0
+        else:
+            self._sil += 1
+        if self._enroll is not None and speech:
+            self._enroll.append(clean.astype(np.float32))
+
+        # решение нейросети «вы / не вы» — только для текущей фразы
+        spk = None
+        if self.speaker is not None and self.spk_enabled and self.focus:
+            self.speaker.feed(clean.astype(np.float32), speech, self._utt)
+            label, utt = self.speaker.decision
+            if utt == self._utt:
+                spk = label
+        self.spk_label = spk
+
         # 2) фильтр «только мой голос»
         if self.focus:
             margin = 20.0 - 14.0 * self.strictness          # 20 дБ (мягко) .. 6 дБ (строго)
@@ -177,13 +224,21 @@ class VoiceIsolator:
             # «режим разговора»: пока вы недавно говорили, ваши тихие слова проходят легче
             self._since_me += 1
             thr_open = thr - TALK_BONUS if self._since_me < TALK_FRAMES else thr
-            speech = vad > 0.5
+            thr_keep = thr - 8.0
+            if spk == "me":
+                # нейросеть узнала вас — пропускаем даже тихие слова
+                thr_open -= SPK_BONUS
+                thr_keep -= SPK_BONUS
             loud = speech and lvl > thr_open
             self._run = self._run + 1 if loud else 0
             # закрытый фильтр открывается только после 2 громких кадров подряд —
             # одиночные всплески чужой речи не проходят
             mine = loud and (self._open or self._run >= 2)
-            keep = self._open and vad > 0.2 and lvl > thr - 8.0
+            keep = self._open and vad > 0.2 and lvl > thr_keep
+            if spk == "other":
+                # нейросеть уверена, что это не вы — глушим, как бы громко ни было
+                mine = keep = False
+                self._hold = 0
 
             # подстройка под вашу громкость: быстро вверх, очень медленно вниз
             if mine and self._calib_left == 0:
@@ -210,6 +265,8 @@ class VoiceIsolator:
             target = 1.0 if self._open else 0.0
             if self._open:
                 self.state_label = "me"
+            elif spk == "other" and speech:
+                self.state_label = "other"
             elif speech and lvl > -65.0:
                 self.state_label = "other"
             else:
@@ -223,7 +280,7 @@ class VoiceIsolator:
         if target >= self._gain:
             new = target
         else:
-            new = self._gain * 0.72
+            new = self._gain * (0.5 if spk == "other" else 0.72)
             if new < 1e-3:
                 new = 0.0
         ramp = np.linspace(self._gain, new, FRAME, endpoint=False)
