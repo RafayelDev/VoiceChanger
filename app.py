@@ -2,6 +2,7 @@
 import json
 import os
 import queue
+import sys
 import threading
 import tkinter as tk
 from tkinter import ttk, messagebox, simpledialog
@@ -10,12 +11,12 @@ from audio_router import (AudioRouter, host_apis, list_devices, default_device,
                           find_virtual_output)
 from hotkeys import GlobalHotkeys
 from noise_suppressor import rnnoise_available
+import paths
 import speaker_id
 from presets import BUILTIN_PRESETS
 from voice_engine import DEFAULT_PARAMS
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+CONFIG_PATH = paths.data("config.json")
 
 BG = "#16171d"
 PANEL = "#1f2129"
@@ -94,6 +95,12 @@ class App:
 
         root.title("VoiceChanger — смена голоса в реальном времени")
         root.configure(bg=BG)
+        icon = paths.bundled("assets", "icon.ico")
+        if os.path.exists(icon):
+            try:
+                root.iconbitmap(default=icon)
+            except tk.TclError:
+                pass
         self._style()
         self._build()
         root.update_idletasks()
@@ -998,12 +1005,60 @@ class EnrollDialog:
         self.win.destroy()
 
 
+def selftest(out_path, model_path=None):
+    """Самопроверка собранного VoiceChanger.exe: VoiceChanger.exe --selftest отчёт.txt [модель]."""
+    import traceback
+    lines = []
+
+    def log(*a):
+        lines.append(" ".join(str(x) for x in a))
+
+    try:
+        import numpy as np
+        import sounddevice as sd
+        from presets import BUILTIN_PRESETS
+        from voice_engine import VoiceEngine
+        log("собран в exe:", paths.FROZEN, "| папка данных:", paths.DATA_DIR)
+        log("RNNoise:", rnnoise_available())
+        log("sherpa-onnx:", speaker_id.sherpa_available())
+        if model_path:
+            rec = speaker_id.SpeakerRecognizer(model_path)
+            e = rec.embed48(np.random.randn(48000).astype(np.float32) * 0.1)
+            log("нейросеть CAM++ работает, отпечаток:", len(e))
+        devs = sd.query_devices()
+        log("аудиоустройств:", len(devs), "| VB-CABLE:",
+            any("cable input" in d["name"].lower() for d in devs))
+        eng = VoiceEngine(48000)
+        eng.set_params(BUILTIN_PRESETS["Женский"])
+        y = eng.process((np.random.randn(48000) * 0.1).astype(np.float32))
+        log("движок голоса:", len(y), "сэмплов, шумоподавление нейросетью:", eng.iso.neural)
+        root = tk.Tk()
+        app = App(root)
+        for _ in range(20):
+            root.update()
+        log("окно:", root.winfo_reqwidth(), "x", root.winfo_reqheight(), "| голосов:",
+            len(app.preset_buttons))
+        app.hotkeys.stop()
+        root.destroy()
+        log("ИТОГ: OK")
+    except Exception:  # noqa: BLE001
+        log(traceback.format_exc())
+        log("ИТОГ: ОШИБКА")
+    with open(out_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
 def main():
     try:
         import ctypes
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except Exception:  # noqa: BLE001
         pass
+    if "--selftest" in sys.argv:
+        i = sys.argv.index("--selftest")
+        args = sys.argv[i + 1:]
+        selftest(args[0], args[1] if len(args) > 1 else None)
+        return
     root = tk.Tk()
     App(root)
     root.mainloop()

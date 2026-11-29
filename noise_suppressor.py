@@ -19,6 +19,8 @@ from collections import deque
 
 import numpy as np
 
+import paths
+
 FRAME = 480            # RNNoise работает кадрами по 10 мс при 48 кГц
 RNN_SR = 48000
 HOLD_FRAMES = 45       # 450 мс удержания между словами
@@ -30,15 +32,26 @@ PAUSE_FRAMES = 20      # 0.2 с тишины = новая фраза (как в 
 RNN_DELAY = 2          # RNNoise сама задерживает звук на 2 кадра (измерено)
 
 
+def _find_rnnoise_dll():
+    name = {"nt": "rnnoise.dll"}.get(os.name, "librnnoise.so")
+    # 1) вшита в VoiceChanger.exe
+    p = paths.bundled(name)
+    if os.path.exists(p):
+        return p
+    # 2) из пакета pyrnnoise (запуск из исходников), без импорта его тяжёлых зависимостей
+    spec = importlib.util.find_spec("pyrnnoise")
+    if spec is None or not spec.submodule_search_locations:
+        return None
+    p = os.path.join(list(spec.submodule_search_locations)[0], name)
+    return p if os.path.exists(p) else None
+
+
 def _load_rnnoise():
-    """Загружаем rnnoise.dll из пакета pyrnnoise, не импортируя его тяжёлые зависимости."""
     try:
-        spec = importlib.util.find_spec("pyrnnoise")
-        if spec is None or not spec.submodule_search_locations:
+        path = _find_rnnoise_dll()
+        if path is None:
             return None
-        folder = list(spec.submodule_search_locations)[0]
-        names = {"nt": "rnnoise.dll"}.get(os.name, "librnnoise.so")
-        lib = ctypes.CDLL(os.path.join(folder, names))
+        lib = ctypes.CDLL(path)
         lib.rnnoise_create.argtypes = [ctypes.c_void_p]
         lib.rnnoise_create.restype = ctypes.c_void_p
         lib.rnnoise_destroy.argtypes = [ctypes.c_void_p]

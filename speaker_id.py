@@ -20,12 +20,13 @@ from collections import deque
 import numpy as np
 from scipy.signal import resample_poly
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+import paths
+
 MODEL_NAME = "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx"
 MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/"
              "speaker-recongition-models/" + MODEL_NAME)
-MODEL_PATH = os.path.join(APP_DIR, "models", MODEL_NAME)
-PROFILE_PATH = os.path.join(APP_DIR, "voice_profile.json")
+MODEL_PATH = paths.data("models", MODEL_NAME)
+PROFILE_PATH = paths.data("voice_profile.json")
 
 ENROLL_SECONDS = 20.0      # сколько речи записывать
 ENROLL_MIN_SECONDS = 10.0  # минимум, чтобы построить отпечаток

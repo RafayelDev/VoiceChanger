@@ -2,6 +2,10 @@
 __pycache__/
 *.pyc
 
+# Сборка exe (готовый VoiceChanger.exe выкладывается в Releases)
+build/
+dist/
+
 # Личные настройки (устройства, свои голоса)
 config.json
 
