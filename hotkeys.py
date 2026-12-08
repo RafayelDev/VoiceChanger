@@ -15,7 +15,11 @@ HOTKEYS = {
     2: (MOD_CONTROL | MOD_ALT, 0x4D, "mute"),     # Ctrl+Alt+M — заглушить
     3: (MOD_CONTROL | MOD_ALT, 0x27, "next"),     # Ctrl+Alt+→ — следующий голос
     4: (MOD_CONTROL | MOD_ALT, 0x25, "prev"),     # Ctrl+Alt+← — предыдущий голос
+    10: (MOD_CONTROL | MOD_ALT, 0x30, "meme_stop"),  # Ctrl+Alt+0 — остановить мемы
 }
+# Ctrl+Alt+1 … Ctrl+Alt+9 — мемы 1–9
+for _i in range(1, 10):
+    HOTKEYS[10 + _i] = (MOD_CONTROL | MOD_ALT, 0x30 + _i, f"meme{_i}")
 
 
 class GlobalHotkeys:

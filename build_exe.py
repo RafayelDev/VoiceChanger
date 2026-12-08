@@ -16,9 +16,9 @@ WORK = os.path.join(os.environ.get("TEMP", HERE), "voicechanger_build")
 # Большие библиотеки, которые scipy и другие пакеты подтягивают «на всякий случай»
 # через необязательные импорты. Программе они не нужны, а весят сотни мегабайт.
 EXCLUDE = [
-    "pyrnnoise", "matplotlib", "av", "audiolab", "PIL", "IPython", "pytest",
+    "pyrnnoise", "matplotlib", "audiolab", "PIL", "IPython", "pytest",
     "torch", "torchvision", "torchaudio", "transformers", "tokenizers", "safetensors",
-    "onnxruntime", "huggingface_hub", "hf_xet", "pydantic", "pydantic_core", "soundfile",
+    "onnxruntime", "huggingface_hub", "hf_xet", "pydantic", "pydantic_core",
     "sympy", "pandas", "cupy", "jax", "jaxlib", "dask", "numba", "tensorflow", "sparse",
     "grpc", "grpc_tools", "google.protobuf", "notebook", "jupyter", "jedi", "zmq",
 ]
@@ -43,6 +43,7 @@ PyInstaller.__main__.run([
     "--add-binary", f"{rnnoise_dll()};.",           # нейросеть шумоподавления
     "--collect-all", "sherpa_onnx",                 # нейросеть распознавания голоса
     "--hidden-import", "sherpa_onnx",
+    "--hidden-import", "av",                         # m4a/aac из Telegram для мемов
     *[arg for m in EXCLUDE for arg in ("--exclude-module", m)],
     "--distpath", os.path.join(HERE, "dist"),
     "--workpath", WORK,

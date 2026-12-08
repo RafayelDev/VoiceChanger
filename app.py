@@ -2,9 +2,11 @@
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from tkinter import ttk, messagebox, simpledialog
 
 from audio_router import (AudioRouter, host_apis, list_devices, default_device,
@@ -12,9 +14,12 @@ from audio_router import (AudioRouter, host_apis, list_devices, default_device,
 from hotkeys import GlobalHotkeys
 from noise_suppressor import rnnoise_available
 import paths
+import memes
 import speaker_id
 from presets import BUILTIN_PRESETS
 from voice_engine import DEFAULT_PARAMS
+import updater
+from version import __version__
 
 CONFIG_PATH = paths.data("config.json")
 
@@ -93,7 +98,7 @@ class App:
         self.bypass = False
         self.mute = False
 
-        root.title("VoiceChanger — смена голоса в реальном времени")
+        root.title(f"VoiceChanger {__version__} — смена голоса в реальном времени")
         root.configure(bg=BG)
         icon = paths.bundled("assets", "icon.ico")
         if os.path.exists(icon):
@@ -114,6 +119,10 @@ class App:
         self.hotkeys = GlobalHotkeys()
         self.hotkeys.start()
         root.after(60, self._tick)
+        # проверка обновлений на GitHub — в фоне, через 2 с после запуска
+        self.update_info = None
+        if "--no-update-check" not in sys.argv:
+            root.after(2000, self._check_updates)
         root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------------ UI
@@ -155,6 +164,83 @@ class App:
                       activeforeground="#fff", relief="flat", bd=0, font=FONT_B,
                       cursor="hand2", padx=12, pady=6, **kw)
         return b
+
+    # ------------------------------------------------------------ обновления
+    def _check_updates(self):
+        res = {}
+
+        def run():
+            try:
+                res["info"] = updater.check()
+            except Exception:  # noqa: BLE001
+                res["info"] = None             # нет интернета или GitHub недоступен — молчим
+            res["done"] = True
+
+        def poll():
+            if not res.get("done"):
+                self.root.after(500, poll)
+                return
+            if res["info"]:
+                self.update_info = res["info"]
+                self._show_update_bar()
+        threading.Thread(target=run, daemon=True).start()
+        poll()
+
+    def _show_update_bar(self):
+        info = self.update_info
+        bar = tk.Frame(self.root, bg="#173b2a", padx=12, pady=8)
+        bar.pack(fill="x", padx=12, pady=(10, 0), before=self.root.winfo_children()[0])
+        self.upd_bar = bar
+        self.l_upd = tk.Label(bar, text=f"🎉 Вышла новая версия {info['version']} "
+                                        f"(у вас {updater.current_version()}).",
+                              bg="#173b2a", fg=GOOD, font=FONT_B)
+        self.l_upd.pack(side="left")
+        tk.Button(bar, text="✕", command=bar.destroy, bg="#173b2a", fg=MUTED, relief="flat",
+                  bd=0, cursor="hand2", font=FONT_B).pack(side="right")
+        self._btn(bar, "Что нового", self._show_update_notes).pack(side="right", padx=6)
+        if updater.can_self_update(info):
+            self.b_upd = self._btn(bar, "⬇ Обновить", self._do_update, color=GOOD, fg="#0b1a12")
+        else:
+            self.b_upd = self._btn(bar, "Открыть страницу загрузки",
+                                   lambda: webbrowser.open(info["url"]), color=GOOD,
+                                   fg="#0b1a12")
+        self.b_upd.pack(side="right")
+
+    def _show_update_notes(self):
+        notes = self.update_info.get("notes") or "Описание на странице выпуска."
+        notes = re.sub(r"[#*`>]", "", notes)
+        if len(notes) > 1500:
+            notes = notes[:1500] + "…"
+        messagebox.showinfo(f"Что нового в {self.update_info['version']}", notes)
+
+    def _do_update(self):
+        info = self.update_info
+        self.b_upd.configure(state="disabled")
+        job = {"p": 0.0, "done": False, "err": None, "path": None}
+
+        def run():
+            try:
+                job["path"] = updater.download(info, lambda f: job.__setitem__("p", f))
+            except Exception as ex:  # noqa: BLE001
+                job["err"] = str(ex)
+            job["done"] = True
+
+        def poll():
+            if not job["done"]:
+                self.l_upd.configure(text=f"⬇ Скачиваю версию {info['version']}… "
+                                          f"{job['p'] * 100:.0f}%")
+                self.root.after(200, poll)
+                return
+            if job["err"]:
+                self.l_upd.configure(text=f"Не получилось скачать: {job['err']}", fg=BAD)
+                self.b_upd.configure(state="normal")
+                return
+            self.l_upd.configure(text="✓ Скачано. Перезапускаю программу…")
+            self.root.update()
+            updater.install_and_restart(job["path"])
+            self._on_close()
+        threading.Thread(target=run, daemon=True).start()
+        poll()
 
     def _build(self):
         # --- устройства ---
@@ -228,12 +314,17 @@ class App:
         bottom = ttk.Frame(self.root)
         bottom.pack(fill="both", expand=True, padx=12, pady=(6, 12))
 
-        # пресеты
+        # пресеты и мемы — две вкладки слева
         left = ttk.Frame(bottom, style="Panel.TFrame", padding=12)
         left.pack(side="left", fill="both", padx=(0, 6))
-        ttk.Label(left, text="Голоса", style="H.TLabel").pack(anchor="w")
-        wrap = ttk.Frame(left, style="Panel.TFrame")
-        wrap.pack(fill="both", expand=True, pady=(8, 8))
+        lnb = ttk.Notebook(left)
+        lnb.pack(fill="both", expand=True)
+        vt = tk.Frame(lnb, bg=PANEL, padx=4, pady=8)
+        mt = tk.Frame(lnb, bg=PANEL, padx=4, pady=8)
+        lnb.add(vt, text="🎭 Голоса")
+        lnb.add(mt, text="😂 Мемы")
+        wrap = ttk.Frame(vt, style="Panel.TFrame")
+        wrap.pack(fill="both", expand=True, pady=(0, 8))
         self.p_canvas = tk.Canvas(wrap, bg=PANEL, highlightthickness=0, width=430)
         sb = ttk.Scrollbar(wrap, orient="vertical", command=self.p_canvas.yview)
         self.p_inner = tk.Frame(self.p_canvas, bg=PANEL)
@@ -244,11 +335,12 @@ class App:
         self.p_canvas.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
         self.p_canvas.bind_all("<MouseWheel>", self._on_wheel)
-        pb = ttk.Frame(left, style="Panel.TFrame")
+        pb = ttk.Frame(vt, style="Panel.TFrame")
         pb.pack(fill="x")
         self._btn(pb, "💾 Сохранить как свой голос", self._save_preset).pack(side="left")
         self._btn(pb, "🗑 Удалить свой", self._delete_preset).pack(side="left", padx=6)
         self._build_preset_buttons()
+        self._build_memes_tab(mt)
 
         # параметры
         right = ttk.Frame(bottom, style="Panel.TFrame", padding=12)
@@ -299,7 +391,8 @@ class App:
             self.res[key] = res
 
         hint = ("Горячие клавиши (работают в любой программе):  Ctrl+Alt+V — эффект вкл/выкл,  "
-                "Ctrl+Alt+M — заглушить микрофон,  Ctrl+Alt+← / → — сменить голос")
+                "Ctrl+Alt+M — заглушить микрофон,  Ctrl+Alt+← / → — сменить голос,  "
+                "Ctrl+Alt+1…9 — мемы,  Ctrl+Alt+0 — стоп")
         tk.Label(right, text=hint, bg=PANEL, fg=MUTED, font=("Segoe UI", 9), wraplength=600,
                  justify="left").pack(fill="x", pady=(8, 0))
 
@@ -476,10 +569,177 @@ class App:
     def _on_wheel(self, e):
         w = self.root.winfo_containing(e.x_root, e.y_root)
         while w is not None:
-            if w is self.p_canvas:
-                self.p_canvas.yview_scroll(int(-e.delta / 120), "units")
+            if w is self.p_canvas or w is getattr(self, "m_canvas", None):
+                w.yview_scroll(int(-e.delta / 120), "units")
                 return
             w = w.master
+
+    # --------------------------------------------------------------- мемы
+    def _build_memes_tab(self, t):
+        mc = self.cfg.get("memes", {})
+        self.board = memes.MemeBoard()
+        self.meme_buttons = {}
+        tk.Label(t, text="Нажмите на мем — его услышат собеседники, даже если микрофон "
+                         "выключен. Ctrl+Alt+1…9 — первые девять мемов, Ctrl+Alt+0 — стоп. "
+                         "Правая кнопка мыши — прослушать, переименовать, удалить.",
+                 bg=PANEL, fg=MUTED, font=("Segoe UI", 9), wraplength=420,
+                 justify="left", anchor="w").pack(fill="x")
+        wrap = tk.Frame(t, bg=PANEL)
+        wrap.pack(fill="both", expand=True, pady=(6, 6))
+        self.m_canvas = tk.Canvas(wrap, bg=PANEL, highlightthickness=0, width=430)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.m_canvas.yview)
+        self.m_inner = tk.Frame(self.m_canvas, bg=PANEL)
+        self.m_inner.bind("<Configure>", lambda e: self.m_canvas.configure(
+            scrollregion=self.m_canvas.bbox("all")))
+        self.m_canvas.create_window((0, 0), window=self.m_inner, anchor="nw")
+        self.m_canvas.configure(yscrollcommand=sb.set)
+        self.m_canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+
+        row = tk.Frame(t, bg=PANEL)
+        row.pack(fill="x")
+        self._btn(row, "➕ Добавить свой звук", self._add_meme).pack(side="left")
+        self._btn(row, "⏹ Стоп", self._stop_memes).pack(side="left", padx=6)
+        row2 = tk.Frame(t, bg=PANEL)
+        row2.pack(fill="x", pady=(8, 0))
+        tk.Label(row2, text="Громкость", bg=PANEL, fg=MUTED, font=FONT).pack(side="left")
+        self.v_mvol = tk.DoubleVar(value=float(mc.get("volume", 1.0)))
+        ttk.Scale(row2, from_=0, to=1.5, variable=self.v_mvol, orient="horizontal", length=140,
+                  command=lambda v: self._meme_settings()).pack(side="left", padx=8)
+        self.l_mvol = tk.Label(row2, text="", bg=PANEL, fg=ACCENT, font=FONT_B, width=5)
+        self.l_mvol.pack(side="left")
+        self.v_mhear = tk.BooleanVar(value=bool(mc.get("hear", True)))
+        ttk.Checkbutton(row2, text="Слышать мемы самому", variable=self.v_mhear,
+                        command=self._meme_hear_changed).pack(side="left", padx=(10, 0))
+        self._build_meme_buttons()
+        self._meme_settings(save=False)
+        # встроенные мемы готовим заранее, чтобы первое нажатие было мгновенным
+        threading.Thread(target=lambda: [self.board.sound(n) for n, _, _ in memes.BUILTIN],
+                         daemon=True).start()
+
+    def _build_meme_buttons(self):
+        for w in self.m_inner.winfo_children():
+            w.destroy()
+        self.meme_buttons = {}
+        for i, (name, emoji, own) in enumerate(self.board.items()):
+            key = f"\nCtrl+Alt+{i + 1}" if i < 9 else ""
+            b = tk.Button(self.m_inner, text=f"{emoji} {name}{key}",
+                          command=lambda n=name: self._play_meme(n),
+                          bg=PANEL2, fg=FG, activebackground=ACCENT, activeforeground="#fff",
+                          relief="flat", bd=0, font=FONT, cursor="hand2", width=15, height=3,
+                          wraplength=135)
+            b.grid(row=i // 3, column=i % 3, padx=3, pady=3, sticky="we")
+            b.bind("<Button-3>", lambda e, n=name, o=own: self._meme_menu(e, n, o))
+            self.meme_buttons[name] = b
+        self.m_inner.update_idletasks()
+        self.m_canvas.configure(width=self.m_inner.winfo_reqwidth())
+
+    def _meme_settings(self, save=True):
+        v = round(float(self.v_mvol.get()), 2)
+        self.l_mvol.configure(text=f"{v * 100:.0f}%")
+        self.router.set_meme_volume(v)
+        self.cfg["memes"] = {"volume": v, "hear": bool(self.v_mhear.get())}
+        if save:
+            self._schedule_save()
+
+    def _meme_hear_changed(self):
+        self.router.hear_memes = bool(self.v_mhear.get())
+        self._meme_settings()
+        if self.router.running:
+            self._start()          # открыть/закрыть вывод в наушники
+
+    def _meme_sound(self, name):
+        try:
+            return self.board.sound(name)
+        except Exception as ex:  # noqa: BLE001
+            self.v_status.set(f"Не получилось открыть звук «{name}»: {ex}")
+            self.lbl_status.configure(fg=BAD)
+            return None
+
+    def _play_meme(self, name):
+        s = self._meme_sound(name)
+        if s is None:
+            return
+        if not self.router.play_meme(s):
+            self._preview_meme(name)
+            self.v_status.set("Мем проигран только вам. Чтобы его услышали собеседники, "
+                              "нажмите «▶ Запустить».")
+            self.lbl_status.configure(fg=WARN)
+            return
+        b = self.meme_buttons.get(name)
+        if b is not None:
+            b.configure(bg=ACCENT)
+            self.root.after(int(len(s) / 48), lambda: b.winfo_exists() and b.configure(bg=PANEL2))
+
+    def _preview_meme(self, name):
+        """Прослушать мем только самому (в наушники), не в микрофон."""
+        s = self._meme_sound(name)
+        if s is None:
+            return
+        dev = self._dev_index(self.out_devs, self.v_mon.get())
+        try:
+            import sounddevice as sd
+            sd.play(s * float(self.v_mvol.get()), 48000, device=dev)
+        except Exception as ex:  # noqa: BLE001
+            self.v_status.set(f"Не получилось проиграть: {ex}")
+
+    def _stop_memes(self):
+        self.router.stop_memes()
+        try:
+            import sounddevice as sd
+            sd.stop()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _meme_by_index(self, i):
+        items = self.board.items()
+        if 0 <= i < len(items):
+            self._play_meme(items[i][0])
+
+    def _meme_menu(self, e, name, own):
+        m = tk.Menu(self.root, tearoff=0, bg=PANEL2, fg=FG, activebackground=ACCENT,
+                    font=FONT)
+        m.add_command(label="🎧 Прослушать самому", command=lambda: self._preview_meme(name))
+        if own:
+            m.add_command(label="✏ Переименовать", command=lambda: self._rename_meme(name))
+            m.add_command(label="🗑 Удалить", command=lambda: self._delete_meme(name))
+        m.tk_popup(e.x_root, e.y_root)
+
+    def _add_meme(self):
+        from tkinter import filedialog
+        files = filedialog.askopenfilenames(
+            title="Выберите звуки для мемов",
+            filetypes=[("Звуки", "*.mp3 *.wav *.ogg *.flac *.opus *.m4a *.aac *.mp4 *.webm"),
+                       ("Все файлы", "*.*")])
+        added, bad = [], []
+        for f in files:
+            try:
+                added.append(self.board.add(f))
+            except Exception as ex:  # noqa: BLE001
+                bad.append(f"{os.path.basename(f)}: {ex}")
+        if added:
+            self._build_meme_buttons()
+            self.v_status.set("Добавлено в мемы: " + ", ".join(added) +
+                              f". Звуки длиннее {memes.MAX_SECONDS} с обрезаются.")
+            self.lbl_status.configure(fg=GOOD)
+        if bad:
+            messagebox.showwarning("Не получилось добавить",
+                                   "Эти файлы не удалось открыть (подходят mp3, wav, ogg, flac, "
+                                   "m4a, aac, mp4):"
+                                   "\n\n" + "\n".join(bad))
+
+    def _rename_meme(self, name):
+        new = simpledialog.askstring("Переименовать", "Новое название:", initialvalue=name,
+                                     parent=self.root)
+        if new and new.strip() != name:
+            if not self.board.rename(name, new):
+                messagebox.showerror("Переименовать", "Такое название уже есть или недопустимо.")
+            self._build_meme_buttons()
+
+    def _delete_meme(self, name):
+        if messagebox.askyesno("Удалить", f"Удалить звук «{name}» из мемов?"):
+            self.board.remove(name)
+            self._build_meme_buttons()
 
     def _all_presets(self):
         items = [(n, p, False) for n, p in BUILTIN_PRESETS.items()]
@@ -578,7 +838,10 @@ class App:
     def _start(self):
         in_dev = self._dev_index(self.in_devs, self.v_in.get())
         out_dev = self._dev_index(self.out_devs, self.v_out.get())
-        mon_dev = self._dev_index(self.out_devs, self.v_mon.get()) if self.v_mon_on.get() else None
+        # наушники открываем, если вы хотите слышать себя или мемы
+        want_mon = self.v_mon_on.get() or self.v_mhear.get()
+        mon_dev = self._dev_index(self.out_devs, self.v_mon.get()) if want_mon else None
+        self.router.hear_memes = bool(self.v_mhear.get())
         if in_dev is None or out_dev is None:
             messagebox.showerror("Ошибка", "Выберите микрофон и устройство вывода.")
             return
@@ -751,6 +1014,7 @@ class App:
             "params": self.params,
             "custom_presets": self.custom,
             "denoise": self.denoise,
+            "memes": self.cfg.get("memes", {}),
         }
         try:
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -782,6 +1046,10 @@ class App:
                     self._step_preset(1)
                 elif ev == "prev":
                     self._step_preset(-1)
+                elif ev == "meme_stop":
+                    self._stop_memes()
+                elif ev.startswith("meme"):
+                    self._meme_by_index(int(ev[4:]) - 1)
         except queue.Empty:
             pass
         self.root.after(60, self._tick)
@@ -1032,12 +1300,22 @@ def selftest(out_path, model_path=None):
         eng.set_params(BUILTIN_PRESETS["Женский"])
         y = eng.process((np.random.randn(48000) * 0.1).astype(np.float32))
         log("движок голоса:", len(y), "сэмплов, шумоподавление нейросетью:", eng.iso.neural)
+        boom = memes.normalize(memes.boom())
+        import soundfile  # noqa: F401
+        try:
+            import av  # noqa: F401
+            has_av = True
+        except ImportError:
+            has_av = False
+        log("мемы: встроенных", len(memes.BUILTIN), "| «Бум»", round(len(boom) / 48000, 1),
+            "с | mp3/wav/ogg: да | m4a:", has_av)
+        log("версия:", __version__)
         root = tk.Tk()
         app = App(root)
         for _ in range(20):
             root.update()
         log("окно:", root.winfo_reqwidth(), "x", root.winfo_reqheight(), "| голосов:",
-            len(app.preset_buttons))
+            len(app.preset_buttons), "| кнопок мемов:", len(app.meme_buttons))
         app.hotkeys.stop()
         root.destroy()
         log("ИТОГ: OK")
@@ -1056,8 +1334,21 @@ def main():
         pass
     if "--selftest" in sys.argv:
         i = sys.argv.index("--selftest")
-        args = sys.argv[i + 1:]
+        args = [a for a in sys.argv[i + 1:i + 3] if not a.startswith("--")]
         selftest(args[0], args[1] if len(args) > 1 else None)
+        return
+    if "--update-test" in sys.argv:
+        # проверка самообновления: VoiceChanger.exe --update-test отчёт.txt --pretend-version 1.0.0
+        out = sys.argv[sys.argv.index("--update-test") + 1]
+        with open(out, "w", encoding="utf-8") as f:
+            info = updater.check()
+            f.write(f"текущая (притворная): {updater.current_version()} | на GitHub: "
+                    f"{info and info['version']} | может обновиться сам: "
+                    f"{updater.can_self_update(info)}\n")
+            if info and updater.can_self_update(info):
+                path = updater.download(info)
+                f.write(f"скачано: {os.path.getsize(path)} байт\n")
+                updater.install_and_restart(path, args=f'--selftest "{out}.after.txt"')
         return
     root = tk.Tk()
     App(root)

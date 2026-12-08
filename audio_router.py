@@ -3,6 +3,7 @@ import threading
 import numpy as np
 import sounddevice as sd
 
+from memes import SoundPlayer
 from voice_engine import VoiceEngine
 
 VIRTUAL_KEYWORDS = ("cable input", "voicemeeter input", "voicemeeter aux input",
@@ -92,6 +93,11 @@ class AudioRouter:
         self.sr = 48000
         self.running = False
         self.errors = []
+        # мемы: подмешиваются в виртуальный микрофон и (по желанию) в ваши наушники
+        self.memes_out = SoundPlayer()
+        self.memes_mon = SoundPlayer()
+        self.hear_memes = True
+        self.has_monitor = False
 
     def _extra(self, dev):
         api = sd.query_hostapis(sd.query_devices(dev)["hostapi"])["name"]
@@ -129,10 +135,13 @@ class AudioRouter:
                 if self.monitor_enabled and self.mon_fifo is not None:
                     self.mon_fifo.push(y)
 
-        def make_out_cb(fifo_getter):
+        def make_out_cb(fifo_getter, player):
             def cb(outdata, frames, t, status):
                 fifo = fifo_getter()
                 y = fifo.pop(frames) if fifo is not None else np.zeros(frames, np.float32)
+                m = player.read(frames)          # мем поверх голоса
+                if m is not None:
+                    y = np.clip(y + m, -1.0, 1.0)
                 outdata[:] = y[:, None]
             return cb
 
@@ -147,13 +156,17 @@ class AudioRouter:
             self.mon_fifo = Fifo(prefill, int(self.sr * 0.12))
 
             out_ch = max(1, min(2, sd.query_devices(out_dev)["max_output_channels"]))
-            outs = self._open(sd.OutputStream, out_dev, out_ch, make_out_cb(lambda: self.out_fifo))
+            outs = self._open(sd.OutputStream, out_dev, out_ch,
+                              make_out_cb(lambda: self.out_fifo, self.memes_out))
             self.streams.append(outs)
 
+            self.has_monitor = False
             if mon_dev is not None and mon_dev != out_dev:
                 mch = max(1, min(2, sd.query_devices(mon_dev)["max_output_channels"]))
-                mons = self._open(sd.OutputStream, mon_dev, mch, make_out_cb(lambda: self.mon_fifo))
+                mons = self._open(sd.OutputStream, mon_dev, mch,
+                                  make_out_cb(lambda: self.mon_fifo, self.memes_mon))
                 self.streams.append(mons)
+                self.has_monitor = True
 
             for s in self.streams:
                 s.start()
@@ -173,6 +186,24 @@ class AudioRouter:
                 pass
         self.streams = []
         self.running = False
+        self.has_monitor = False
+        self.stop_memes()
+
+    def play_meme(self, sound):
+        """Мем в виртуальный микрофон (собеседникам) и, если включено, вам в наушники."""
+        if not self.running:
+            return False
+        self.memes_out.play(sound)
+        if self.hear_memes and self.has_monitor:
+            self.memes_mon.play(sound)
+        return True
+
+    def stop_memes(self):
+        self.memes_out.stop()
+        self.memes_mon.stop()
+
+    def set_meme_volume(self, v):
+        self.memes_out.volume = self.memes_mon.volume = float(v)
 
     def set_monitor(self, enabled):
         self.monitor_enabled = enabled
